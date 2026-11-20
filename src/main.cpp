@@ -251,6 +251,116 @@ static wchar_t gAudioErr[256] = L"";
 static HWND gEditorWnd = nullptr;
 static std::wstring gSettingsPath;
 
+//---------------------------------------------------------------- recorder
+// Audio thread pushes (in block, out block) pairs into a lock-free SPSC ring; a writer thread writes the WAVs.
+struct Recorder
+{
+	static const int SLOTS = 512;                       // 512 blocks = ~5.5 s of slack at 48 kHz
+	struct Slot { float in[BLOCK * 2]; float out[BLOCK * 2]; };
+	std::vector<Slot> slots{SLOTS};
+	std::atomic<size_t> wr{0}, rd{0};
+	std::atomic<bool> on{false};                        // producer pushes while true
+	std::atomic<bool> finish{false};
+	std::atomic<long long> blocks{0};                   // blocks pushed (audio thread)
+	std::atomic<int> dropped{0};
+	std::atomic<int> nToggles{0};
+	long long toggleAt[256]; bool toggleTo[256];
+	bool lastBypass = false, startBypass = false;
+	std::thread th;
+	FILE *fi = nullptr, *fo = nullptr;
+	long long framesWritten = 0;
+	std::wstring base, pluginName, pluginPath;
+	double rate = 48000;
+
+	static void hdr(FILE* f, double rate, long long frames)
+	{
+		unsigned dataBytes = (unsigned)(frames * 8);
+		unsigned char h[58]; memset(h, 0, sizeof h);
+		auto u32 = [&](int o, unsigned v) { memcpy(h + o, &v, 4); };
+		auto u16 = [&](int o, unsigned short v) { memcpy(h + o, &v, 2); };
+		memcpy(h, "RIFF", 4); u32(4, 50 + dataBytes); memcpy(h + 8, "WAVE", 4);
+		memcpy(h + 12, "fmt ", 4); u32(16, 18); u16(20, 3); u16(22, 2); u32(24, (unsigned)rate);
+		u32(28, (unsigned)rate * 8); u16(32, 8); u16(34, 32); u16(36, 0);
+		memcpy(h + 38, "fact", 4); u32(42, 4); u32(46, (unsigned)frames);
+		memcpy(h + 50, "data", 4); u32(54, dataBytes);
+		fseek(f, 0, SEEK_SET); fwrite(h, 1, sizeof h, f);
+	}
+	bool start(double r, const std::wstring& pName, const std::wstring& pPath, bool bypass)
+	{
+		wchar_t up[MAX_PATH]; GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH);
+		std::wstring dir = std::wstring(up) + L"\\Music"; CreateDirectoryW(dir.c_str(), nullptr);
+		dir += L"\\ABHost"; CreateDirectoryW(dir.c_str(), nullptr);
+		SYSTEMTIME t; GetLocalTime(&t);
+		wchar_t n[64]; swprintf_s(n, L"\\%04d%02d%02d-%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+		base = dir + n; rate = r; pluginName = pName; pluginPath = pPath;
+		_wfopen_s(&fi, (base + L"_in.wav").c_str(), L"wb");
+		_wfopen_s(&fo, (base + L"_out.wav").c_str(), L"wb");
+		if (!fi || !fo) { if (fi) fclose(fi); if (fo) fclose(fo); fi = fo = nullptr; return false; }
+		hdr(fi, rate, 0); hdr(fo, rate, 0);
+		wr = rd = 0; blocks = 0; dropped = 0; nToggles = 0; framesWritten = 0; finish = false;
+		lastBypass = startBypass = bypass;
+		th = std::thread([this] { writer(); });
+		on = true;
+		return true;
+	}
+	// audio thread
+	void push(const float* iL, const float* iR, const float* oL, const float* oR, bool bypass)
+	{
+		if (!on) return;
+		if (bypass != lastBypass)
+		{
+			int k = nToggles.load();
+			if (k < 256) { toggleAt[k] = blocks.load() * BLOCK; toggleTo[k] = bypass; nToggles = k + 1; }
+			lastBypass = bypass;
+		}
+		size_t w = wr.load(), r = rd.load();
+		if (w - r >= (size_t)SLOTS) { dropped++; return; }      // writer too slow: block not recorded
+		Slot& s = slots[w % SLOTS];
+		for (int i = 0; i < BLOCK; i++) { s.in[2 * i] = iL[i]; s.in[2 * i + 1] = iR[i]; s.out[2 * i] = oL[i]; s.out[2 * i + 1] = oR[i]; }
+		wr.store(w + 1);
+		blocks++;
+	}
+	void writer()
+	{
+		while (true)
+		{
+			size_t r = rd.load(), w = wr.load();
+			if (r == w) { if (finish) break; Sleep(15); continue; }
+			Slot& s = slots[r % SLOTS];
+			fwrite(s.in, 4, BLOCK * 2, fi); fwrite(s.out, 4, BLOCK * 2, fo);
+			framesWritten += BLOCK;
+			rd.store(r + 1);
+		}
+	}
+	void stop()
+	{
+		if (!th.joinable()) return;
+		on = false; Sleep(60);          // let a push in flight finish
+		finish = true; th.join();
+		hdr(fi, rate, framesWritten); hdr(fo, rate, framesWritten);
+		fclose(fi); fclose(fo); fi = fo = nullptr;
+		FILE* f = nullptr; _wfopen_s(&f, (base + L"_info.txt").c_str(), L"wb");
+		if (f)
+		{
+			std::string s = "ABHost recording\r\n";
+			s += "plugin name: " + narrow(pluginName) + "\r\nplugin path: " + narrow(pluginPath) + "\r\n";
+			char b[256];
+			snprintf(b, sizeof b, "sample rate: %d Hz\r\nblock size: %d frames\r\nframes written: %lld (%.2f s)\r\nblocks dropped (writer too slow): %d\r\n",
+			         (int)rate, BLOCK, framesWritten, framesWritten / rate, dropped.load());
+			s += b;
+			s += std::string("bypass at start: ") + (startBypass ? "ON" : "OFF") + "\r\n";
+			int k = nToggles.load();
+			if (!k) s += "bypass toggles: none\r\n";
+			for (int i = 0; i < k; i++)
+			{ snprintf(b, sizeof b, "bypass toggle at sample %lld (block boundary): %s\r\n", toggleAt[i], toggleTo[i] ? "ON" : "OFF"); s += b; }
+			s += "in.wav = signal entering the plugin; out.wav = signal played; same start sample.\r\n";
+			fwrite(s.data(), 1, s.size(), f); fclose(f);
+		}
+	}
+};
+static Recorder gRec;
+static HWND gRecBtn;
+
 //---------------------------------------------------------------- settings
 static std::wstring iniGet(const wchar_t* key)
 {
@@ -404,13 +514,15 @@ static void audioMain(std::wstring inId, std::wstring outId, double rate)
 			{
 				for (int i = 0; i < BLOCK; i++) inQ.pop(bl[i], br[i]);
 				bool done = false;
-				if (!gBypassFlag.load() && TryEnterCriticalSection(&gPlugLock))
+				bool byp = gBypassFlag.load();
+					if (!byp && TryEnterCriticalSection(&gPlugLock))
 				{
 					if (gPlugin) { gPlugin->process(bl, br, ol, or_); done = true; }
 					LeaveCriticalSection(&gPlugLock);
 				}
 				if (!done) { memcpy(ol, bl, sizeof(ol)); memcpy(or_, br, sizeof(or_)); }
-				for (int i = 0; i < BLOCK; i++) outQ.push(ol[i], or_[i]);
+				gRec.push(bl, br, ol, or_, byp);
+					for (int i = 0; i < BLOCK; i++) outQ.push(ol[i], or_[i]);
 			}
 			// drift: too much queued -> drop a frame
 			if (outQ.cnt > DRIFT_MAX) outQ.drop(1);
@@ -588,9 +700,25 @@ static bool loadPlugin(const std::wstring& wpath, std::wstring& errOut)
 }
 
 //---------------------------------------------------------------- start / stop
+static void stopRecording()
+{
+	gRec.stop();
+	SendMessageW(gRecBtn, BM_SETCHECK, BST_UNCHECKED, 0);
+}
+
+static void toggleRecording()
+{
+	if (gRec.th.joinable()) { stopRecording(); return; }
+	if (!gRun) { MessageBoxW(gMain, L"Start the audio first.", APPNAME, MB_OK); SendMessageW(gRecBtn, BM_SETCHECK, BST_UNCHECKED, 0); return; }
+	bool ok = gRec.start((double)gActiveRate.load(), gPlugin ? widen(gPlugin->name) : L"(none)", gPlugin ? widen(gPlugin->path) : L"", gBypassFlag.load());
+	SendMessageW(gRecBtn, BM_SETCHECK, ok ? BST_CHECKED : BST_UNCHECKED, 0);
+	if (!ok) MessageBoxW(gMain, L"Cannot create the files in Music\\ABHost.", APPNAME, MB_OK);
+}
+
 static void stopAudio()
 {
 	if (!gRun) return;
+	if (gRec.th.joinable()) stopRecording();
 	gRun = false;
 	if (gThread.joinable()) gThread.join();
 	SetWindowTextW(gStartBtn, L"Start");
@@ -656,7 +784,7 @@ static void browseFolder()
 }
 
 //---------------------------------------------------------------- main window
-enum { ID_IN = 100, ID_OUT, ID_LOAD, ID_FOLDER, ID_RELOAD, ID_OPEN, ID_BYPASS, ID_START, ID_STATUS, ID_TIMER = 1 };
+enum { ID_IN = 100, ID_OUT, ID_LOAD, ID_FOLDER, ID_RELOAD, ID_OPEN, ID_BYPASS, ID_START, ID_STATUS, ID_REC, ID_TIMER = 1 };
 
 static void updateStatus()
 {
@@ -665,6 +793,7 @@ static void updateStatus()
 	else if (gRun) swprintf_s(b, L"Running | %d Hz | block %d | in %d / out %d frames | xruns %d%s", gActiveRate.load(), BLOCK,
 	                          gInFill.load(), gOutFill.load(), gXruns.load(), gBypassFlag ? L" | BYPASS" : L"");
 	else swprintf_s(b, L"Stopped");
+	if (gRec.on) { int s = (int)(gRec.blocks.load() * BLOCK / (gRec.rate > 0 ? gRec.rate : 48000)); wchar_t r[40]; swprintf_s(r, L"  |  REC %02d:%02d", s / 60, s % 60); wcscat_s(b, r); }
 	SetWindowTextW(gStatus, b);
 }
 
@@ -682,6 +811,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l)
 			break;
 		case ID_OPEN: if (!openEditor()) MessageBoxW(h, L"No plugin loaded or it has no editor.", APPNAME, MB_OK); break;
 		case ID_BYPASS: gBypassFlag = SendMessageW(gBypass, BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(); break;
+		case ID_REC: toggleRecording(); break;
 		case ID_START: if (gRun) stopAudio(); else startAudio(); saveSettings(); break;
 		case ID_IN: case ID_OUT:
 			if (HIWORD(w) == CBN_SELCHANGE) saveSettings();
@@ -766,6 +896,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int)
 	gOpenBtn = mk(L"BUTTON", L"Open plugin window", WS_TABSTOP, 308, 78, 130, 26, ID_OPEN);
 	gPlugName = mk(L"STATIC", L"(no plugin)", SS_LEFTNOWORDWRAP, 12, 114, 536, 20, 0);
 	gBypass = mk(L"BUTTON", L"Bypass", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 144, 90, 22, ID_BYPASS);
+	gRecBtn = mk(L"BUTTON", L"Record", BS_AUTOCHECKBOX | BS_PUSHLIKE | WS_TABSTOP, 336, 140, 100, 30, ID_REC);
 	gStartBtn = mk(L"BUTTON", L"Start", BS_DEFPUSHBUTTON | WS_TABSTOP, 448, 140, 100, 30, ID_START);
 	gStatus = mk(L"STATIC", L"Stopped", 0, 12, 190, 536, 34, ID_STATUS);
 
@@ -802,6 +933,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int)
 		      gPlugin ? gPlugin->inCh : 0, gPlugin ? gPlugin->outCh : 0, narrow(e).c_str());
 		if (ok) { bool eo = openEditor(); logf_("editor opened: %d", eo); }
 		startAudio();
+		Sleep(500); toggleRecording(); logf_("recording: %d", (int)gRec.th.joinable());
 		t0 = GetTickCount64();
 	}
 
@@ -811,6 +943,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int)
 		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
 		{
 			if (msg.message == WM_QUIT) goto done;
+			if (msg.message == WM_KEYDOWN && msg.wParam == 'R' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) { PostMessageW(gMain, WM_COMMAND, ID_REC, 0); continue; }
 			if (msg.message == WM_KEYDOWN && msg.wParam == 'R' && (GetKeyState(VK_CONTROL) & 0x8000)) { PostMessageW(gMain, WM_COMMAND, ID_RELOAD, 0); continue; }
 			if (!IsDialogMessageW(gMain, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 		}
