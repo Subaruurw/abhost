@@ -12,12 +12,13 @@ A/B リスニング用のシンプルな Windows 向け VST3 ホストです。V
 ## 使い方
 
 1. [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) をインストールします。
-2. 音楽アプリの出力先を `CABLE Input (VB-Audio Virtual Cable)` にして再生します。
-3. `ABHost.exe` を起動します。Input は自動で `CABLE Output` が選ばれます。
-4. Output に使用したいヘッドホンやスピーカーを選択します（CABLE 系は初期選択されません）。
-5. `Load plugin...` で `.vst3` ファイルを選択します（フォルダ形式の場合は `Folder...`）。
-6. `Open plugin window` でプラグインの GUI を開きます。
-7. `Start` で開始し、`Bypass` で素通しとプラグイン通過を切り替えて聴き比べます。
+2. [Releases](https://github.com/Subaruurw/abhost/releases) から `ABHost.exe` をダウンロードします（または下記の手順でビルドします）。
+3. 音楽アプリの出力先を `CABLE Input (VB-Audio Virtual Cable)` にして再生します。
+4. `ABHost.exe` を起動します。Input は自動で `CABLE Output` が選ばれます。
+5. Output に使用したいヘッドホンやスピーカーを選択します（CABLE 系は初期選択されません）。
+6. `Load plugin...` で `.vst3` ファイルを選択します（フォルダ形式の場合は `Folder...`）。
+7. `Open plugin window` でプラグインの GUI を開きます。
+8. `Start` で開始し、`Bypass` で素通しとプラグイン通過を切り替えて聴き比べます。
 
 ## ビルド
 
